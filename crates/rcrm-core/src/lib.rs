@@ -8,6 +8,7 @@ mod file_util;
 mod locked_page;
 pub mod log_level;
 pub mod project;
+pub mod verify;
 
 pub use base72::b72_decode_rust as b72decode;
 pub use crypt::{FileHeader, KDF_M_COST, KDF_P_COST, KDF_T_COST, Manager, key_index};
@@ -18,3 +19,4 @@ pub use file_util::{
 #[cfg(target_os = "linux")]
 pub use locked_page::disable_core_dumps;
 pub use project::{ProjectedFile, SessionKey};
+pub use verify::{ScanStrategy, VerifyOutcome, sort_by_physical_order, verify_files};
