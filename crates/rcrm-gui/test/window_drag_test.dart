@@ -12,6 +12,8 @@
 // in a library-level flag, which a test cannot reset, so the fallback case is
 // deliberately the LAST test in this file.
 
+import 'dart:io' show Platform;
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rcrm_gui/services/platform_bridge.dart';
@@ -54,6 +56,8 @@ void main() {
         .setMockMethodCallHandler(plugin, null);
   });
 
+  // The runner channel is Windows-only: elsewhere `startWindowDrag` goes
+  // straight to window_manager, so these two wire assertions cannot hold.
   test('fullscreen posts no move at all', () async {
     mockRunner((call) async {
       runnerCalls.add(call.method);
@@ -65,7 +69,7 @@ void main() {
 
     expect(runnerCalls, isEmpty);
     expect(pluginCalls, ['isFullScreen']);
-  });
+  }, skip: !Platform.isWindows);
 
   test('with the channel, the move goes through rcrm/window', () async {
     mockRunner((call) async {
@@ -79,7 +83,7 @@ void main() {
     expect(runnerCalls, ['startWindowDrag']);
     // The plugin is only asked about fullscreen; it is never asked to drag.
     expect(pluginCalls, ['isFullScreen']);
-  });
+  }, skip: !Platform.isWindows);
 
   test(
     'a runner without the channel falls back, and keeps falling back',
@@ -104,5 +108,9 @@ void main() {
         reason: 'a channel that failed once must not disable dragging entirely',
       );
     },
+    // On non-Windows the function returns at the `startsDragInDart` guard,
+    // so the MissingPluginException fallback below never runs — the test
+    // would pass even with that fallback deleted.
+    skip: !Platform.isWindows,
   );
 }
