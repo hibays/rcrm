@@ -365,6 +365,9 @@ class _State extends ConsumerState<CastRemoteScreen>
     final client = ref.read(serverProvider).client;
     if (client == null) return const [];
     final result = await client.listAll(dir);
+    // A failed PROPFIND must not be cached as "this folder has no videos" —
+    // that would cancel auto-next for the rest of the session.
+    if (result.error != null) throw StateError(result.error!);
     final videos = result.files.where((f) => f.type == MediaType.video).toList()
       ..sort((a, b) => naturalCompare(a.name, b.name));
     _dirVideosCache[dir] = videos;
@@ -456,6 +459,7 @@ class _State extends ConsumerState<CastRemoteScreen>
       try {
         final result = await client.listAll(path);
         if (gen != _dirLoadGen) return;
+        if (result.error != null) throw StateError(result.error!);
         subdirs = result.subdirs.toList()..sort(naturalCompare);
         final files = result.files.toList();
         // Single source of truth: MediaItem.type (same classification as
@@ -1527,6 +1531,7 @@ class _FolderPreviewState extends ConsumerState<_FolderPreview> {
       final client = ref.read(serverProvider).client;
       if (client == null) return null;
       final result = await client.listAll(dir);
+      if (result.error != null) return null;
       MediaItem? firstVideo;
       for (final f in result.files) {
         if (f.type == MediaType.image) return f;
