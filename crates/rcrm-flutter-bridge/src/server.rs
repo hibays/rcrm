@@ -349,6 +349,10 @@ fn canonical_dirs(dirs_json: &str) -> Result<Vec<PathBuf>, String> {
 /// `password` is the pointer from `rcrm_password_buffer`, or null for plaintext.
 pub fn start(dirs_json: &str, password: *const u8, bind_addr: &str, port: u16) -> i32 {
 	clear_error();
+	#[cfg(target_os = "linux")]
+	if let Err(e) = rcrm_core::disable_core_dumps() {
+		rcrm_core::log_error!("[bridge] cannot disable core dumps: {e}");
+	}
 
 	// Validate inputs first — pure checks, no session mutation. The single
 	// teardown below runs regardless of the outcome, so a rejected start still

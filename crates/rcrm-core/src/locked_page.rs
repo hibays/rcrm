@@ -10,10 +10,32 @@ use zeroize::Zeroize;
 
 // ── Platform-specific allocation ────────────────────────
 
+/// Process-wide best-effort core-dump policy. `alloc_locked` tries it lazily
+/// when `MADV_DONTDUMP` is unavailable; startup code may call it explicitly.
+/// Failure is non-fatal — locked pages are still zeroized on drop.
+#[cfg(target_os = "linux")]
+pub use imp::disable_core_dumps;
+
 #[cfg(unix)]
 mod imp {
 	use std::io;
 	use std::ptr;
+
+	/// Fallback for hosts where `MADV_DONTDUMP` is unavailable: disable core
+	/// dumps process-wide. Idempotent; failure is best-effort and never aborts
+	/// key derivation.
+	#[cfg(target_os = "linux")]
+	pub fn disable_core_dumps() -> io::Result<()> {
+		let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+		if unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) } != 0 {
+			return Err(io::Error::last_os_error());
+		}
+		limit.rlim_cur = 0;
+		if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
+			return Err(io::Error::last_os_error());
+		}
+		Ok(())
+	}
 
 	pub fn alloc_locked(size: usize) -> io::Result<(*mut u8, usize)> {
 		let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
@@ -36,11 +58,25 @@ mod imp {
 			unsafe { libc::munmap(ptr, len) };
 			return Err(e);
 		}
-		// Keep the key out of core dumps, like OpenSSL's secure heap. Failure
-		// is non-fatal: the memory is still locked and zeroized on drop.
+		// Keep the key out of core dumps, like OpenSSL's secure heap.
 		#[cfg(target_os = "linux")]
-		unsafe {
-			libc::madvise(ptr, len, libc::MADV_DONTDUMP);
+		{
+			// SAFETY: ptr is page-aligned, non-null, and `len` bytes are a
+			// live private anonymous mapping owned by this call; the advice
+			// values are constants. No other reference to the page exists.
+			unsafe {
+				// DONTDUMP takes precedence over /proc/pid/coredump_filter
+				// (man madvise(2)); the global fallback is best-effort. A
+				// hardened host may refuse both — that must not turn into a
+				// key-derivation failure.
+				if libc::madvise(ptr, len, libc::MADV_DONTDUMP) != 0 {
+					let _ = disable_core_dumps();
+				}
+				// man madvise(2) recommends WIPEONFORK for "cryptographic
+				// secrets": a forked child gets zeros, not a CoW alias.
+				// Best-effort (Linux >= 4.14).
+				let _ = libc::madvise(ptr, len, libc::MADV_WIPEONFORK);
+			}
 		}
 		Ok((ptr as *mut u8, len))
 	}

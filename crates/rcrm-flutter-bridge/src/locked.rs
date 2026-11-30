@@ -89,10 +89,19 @@ mod imp {
 			unsafe { libc::munmap(ptr, len) };
 			return Err(e);
 		}
-		// Keep the plaintext out of core dumps, like OpenSSL's secure heap.
+		// Keep the plaintext out of core dumps on a best-effort basis: a
+		// hardened host may refuse both this advice and the global fallback,
+		// but that must not make password storage unavailable.
+		// SAFETY: ptr is page-aligned and `len` bytes are a live private
+		// anonymous mapping owned here; the advice value is a constant.
 		#[cfg(target_os = "linux")]
 		unsafe {
-			libc::madvise(ptr, len, libc::MADV_DONTDUMP);
+			if libc::madvise(ptr, len, libc::MADV_DONTDUMP) != 0 {
+				let _ = rcrm_core::disable_core_dumps();
+			}
+			// Same as core's LockedKey: a forked child gets zeros rather than
+			// a CoW alias of the plaintext page. Best-effort (Linux >= 4.14).
+			let _ = libc::madvise(ptr, len, libc::MADV_WIPEONFORK);
 		}
 		Ok((ptr as *mut u8, len))
 	}

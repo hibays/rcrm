@@ -184,6 +184,10 @@ impl PadToWidth for std::borrow::Cow<'_, str> {
 // =======================
 
 fn main() -> io::Result<()> {
+	#[cfg(target_os = "linux")]
+	if let Err(e) = rcrm_core::disable_core_dumps() {
+		eprintln!("warning: cannot disable core dumps: {e}");
+	}
 	let args = preprocess_args();
 	match args.command {
 		Some(Command::Crypt { dir, path }) => {
