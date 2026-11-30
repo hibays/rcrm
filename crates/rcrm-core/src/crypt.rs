@@ -15,7 +15,7 @@ use blake2::{Blake2b, Blake2b512, Blake2s256, Digest};
 use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::base72::b72_encode_rust as b72encode;
 use crate::locked_page::LockedKey;
@@ -73,6 +73,49 @@ pub fn key_index(password: &[u8]) -> u64 {
 pub const KDF_M_COST: u32 = 1 << 15; // 32 MiB
 pub const KDF_T_COST: u32 = 7;
 pub const KDF_P_COST: u32 = 4;
+
+/// Argon2's working set: zeroed pages, wiped on drop. Owns its allocation
+/// directly, so no `Vec` capacity/ownership hand-off is involved.
+struct Argon2Blocks {
+	ptr: std::ptr::NonNull<argon2::Block>,
+	len: usize,
+	layout: std::alloc::Layout,
+}
+
+impl Argon2Blocks {
+	fn new(len: usize) -> Self {
+		let layout = std::alloc::Layout::array::<argon2::Block>(len)
+			.expect("Argon2 block count must form a valid layout");
+		// SAFETY: layout is non-zero-sized and matches Block's alignment;
+		// alloc_zeroed returns null or aligned zeroed bytes, and every bit
+		// pattern of Block([u64; 128]) is valid.
+		let raw = unsafe { std::alloc::alloc_zeroed(layout) } as *mut argon2::Block;
+		let ptr = std::ptr::NonNull::new(raw).expect("Argon2 working-set allocation failed");
+		Self { ptr, len, layout }
+	}
+}
+
+impl AsMut<[argon2::Block]> for Argon2Blocks {
+	fn as_mut(&mut self) -> &mut [argon2::Block] {
+		// SAFETY: ptr is non-null, aligned, and valid for `len` blocks for the
+		// lifetime of &mut self (unique access; no other reference is live).
+		unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+	}
+}
+
+impl Drop for Argon2Blocks {
+	fn drop(&mut self) {
+		// SAFETY: unique ownership; the allocation is still live for `len`
+		// blocks and `layout` is the exact layout used by alloc_zeroed.
+		unsafe {
+			let blocks = std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len);
+			for block in blocks {
+				block.zeroize();
+			}
+			std::alloc::dealloc(self.ptr.as_ptr().cast(), self.layout);
+		}
+	}
+}
 
 // =======================
 // Manager Struct
@@ -149,9 +192,15 @@ impl Manager {
 		// into it — the derived key never touches the stack (OpenSSL
 		// OPENSSL_secure_zalloc pattern).
 		let mut lk = LockedKey::<32>::zeroed().expect("mlock/VirtualLock failed for derived key");
+		// Own Argon2's working set so it is wiped on drop. Argon2's own
+		// `Blocks` also allocates with `alloc_zeroed`, but its `Drop` only
+		// deallocates — the 32 MiB of password-derived blocks are left in
+		// freed heap memory. `Argon2Blocks` adds the wipe and owns exactly
+		// what it allocated (no `Vec::from_raw_parts` hand-off).
+		let mut blocks = Argon2Blocks::new(argon2.params().block_count());
 		argon2
-			.hash_password_into(key, salt, lk.as_mut_bytes())
-			.unwrap();
+			.hash_password_into_with_memory(key, salt, lk.as_mut_bytes(), blocks.as_mut())
+			.expect("Argon2 params/blocks are fixed constants and must be valid");
 		lk
 	}
 
