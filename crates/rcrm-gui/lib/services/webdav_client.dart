@@ -1,7 +1,7 @@
 // services/webdav_client.dart
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show HandshakeException, HttpDate, TlsException;
+import 'dart:io' show HandshakeException, HttpClient, HttpDate, TlsException;
 import 'dart:typed_data';
 
 import 'bounded_fetch.dart' show kBoundedFetchDeadline, kBoundedFetchStall;
@@ -70,12 +70,19 @@ class WebDavClient {
         .toString();
   }
 
+  /// The scan client needs its OWN instance: `sharedHttpClient` is used by
+  /// bounded fetchers, never by WebDAV. Without a cap, a broad directory walk
+  /// can open more sockets than the server's 50-connection ceiling and have
+  /// whole subtrees silently dropped. `createScanHttpClient` shares the full
+  /// policy (pinning, 13/31 cap, connect/idle timeouts) with the fetchers.
+  static HttpClient _scanHttpClient() => createScanHttpClient();
+
   WebDavClient({
     required this.baseUrl,
     this.username,
     this.password,
     http.Client? client,
-  }) : _client = client ?? IOClient(createTrustAwareHttpClient()) {
+  }) : _client = client ?? IOClient(_scanHttpClient()) {
     if (username != null && password != null) {
       _authHeader = 'Basic ${base64Encode(utf8.encode('$username:$password'))}';
     }
@@ -131,13 +138,23 @@ class WebDavClient {
       final r = await _client.send(request);
       if (r.statusCode == 207) {
         final xml = await r.stream.bytesToString();
+        // Small listings parse inline: `compute()` would spawn a fresh isolate
+        // for every folder (measured ~5ms each warm, far more on a cold
+        // Android VM), which dominated a 15-folder scan. A huge single
+        // directory is different — a full DOM there can cost multiple frames,
+        // so above the threshold we still hand it to a worker isolate.
+        if (xml.length <= kInlineParseChars) {
+          return _parseAll(xml, normPath, authenticatedBaseUrl);
+        }
         return await compute(
           _parseAllCompute,
           _ParseAllArgs(xml, normPath, authenticatedBaseUrl),
         );
       }
-    } catch (_) {}
-    return const ListAllResult([], []);
+      return ListAllResult([], [], error: 'PROPFIND $normPath: HTTP ${r.statusCode}');
+    } catch (e) {
+      return ListAllResult([], [], error: 'PROPFIND $normPath failed: $e');
+    }
   }
 
   Future<List<String>> listSubdirectories(String path) async {
@@ -402,8 +419,17 @@ String _albumName(String fp, String cp) {
 class ListAllResult {
   final List<MediaItem> files;
   final List<String> subdirs;
-  const ListAllResult(this.files, this.subdirs);
+  /// Non-null when the PROPFIND failed: callers must not treat it as an empty
+  /// directory, or a whole subtree silently disappears from the library.
+  final String? error;
+  const ListAllResult(this.files, this.subdirs, {this.error});
 }
+
+/// Above this, a PROPFIND response is big enough that building the whole XML
+/// DOM on the UI isolate can drop frames; below it an isolate spawn costs more
+/// than the parse. Roughly 300+ entries. Measured in UTF-16 code units (Dart
+/// `String.length`), so non-ASCII paths can make the HTTP body ~3x larger.
+const int kInlineParseChars = 128 * 1024;
 
 class _ParseAllArgs {
   final String xml;
@@ -412,9 +438,8 @@ class _ParseAllArgs {
   const _ParseAllArgs(this.xml, this.currentPath, this.baseUrl);
 }
 
-ListAllResult _parseAllCompute(_ParseAllArgs args) {
-  return _parseAll(args.xml, args.currentPath, args.baseUrl);
-}
+ListAllResult _parseAllCompute(_ParseAllArgs args) =>
+    _parseAll(args.xml, args.currentPath, args.baseUrl);
 
 ListAllResult _parseAll(String xml, String currentPath, String baseUrl) {
   final files = <MediaItem>[];

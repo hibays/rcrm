@@ -360,6 +360,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           const DoctorPanel(),
           const SizedBox(height: 24),
 
+          // A partial library is not a complete one: one failed PROPFIND
+          // only skips that subtree, but the user must know the rest of the
+          // library is still loading-incomplete rather than truly empty.
+          if (scanState.unavailableFolders > 0)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 16),
+              child: _buildPartialLibraryNotice(scanState.unavailableFolders),
+            ),
+
           // ── Featured / Recommended section ────
           if (recommended.isNotEmpty) ...[
             _sectionHeader(context, 'Recommended', Icons.star),
@@ -647,6 +656,35 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           const Icon(Icons.error_outline, size: 48, color: Colors.red),
           const SizedBox(height: 16),
           Text(error, textAlign: TextAlign.center),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPartialLibraryNotice(int count) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.errorContainer,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.folder_off_outlined,
+            size: 20,
+            color: Theme.of(context).colorScheme.onErrorContainer,
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              '$count folder${count == 1 ? '' : 's'} unavailable — the rest of the library is shown',
+              style: TextStyle(
+                color: Theme.of(context).colorScheme.onErrorContainer,
+              ),
+            ),
+          ),
         ],
       ),
     );

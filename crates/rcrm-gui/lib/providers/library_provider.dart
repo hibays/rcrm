@@ -30,11 +30,16 @@ class ScanState {
   /// Used by consumers to invalidate caches that depend on library content.
   final int scanGen;
 
+  /// Folders whose PROPFIND failed in the last scan. The library is partial,
+  /// not empty — surfaces as a warning once the scan finishes.
+  final int unavailableFolders;
+
   const ScanState({
     this.isLoading = false,
     this.error,
     this.hasCompletedOnce = false,
     this.scanGen = 0,
+    this.unavailableFolders = 0,
   });
 
   ScanState copyWith({
@@ -42,12 +47,14 @@ class ScanState {
     String? error,
     bool? hasCompletedOnce,
     int? scanGen,
+    int? unavailableFolders,
   }) {
     return ScanState(
       isLoading: isLoading ?? this.isLoading,
       error: error,
       hasCompletedOnce: hasCompletedOnce ?? this.hasCompletedOnce,
       scanGen: scanGen ?? this.scanGen,
+      unavailableFolders: unavailableFolders ?? this.unavailableFolders,
     );
   }
 }
@@ -103,9 +110,15 @@ class ScanCoordinator extends Notifier<ScanState> {
         isLoading: false,
         hasCompletedOnce: true,
         scanGen: _scanGen,
+        unavailableFolders: library.failedLists,
       );
     } on TimeoutException {
       if (myGen != _scanGen) return;
+      // A failed scan must invalidate its own generation just like stop():
+      // sibling scans may still be in flight and would otherwise keep adding
+      // a half-library behind the error state.
+      _scanGen++;
+      _clearAll();
       state = state.copyWith(
         isLoading: false,
         error: 'Scan timed out. Large libraries may need more time.',
@@ -113,6 +126,8 @@ class ScanCoordinator extends Notifier<ScanState> {
       );
     } catch (e) {
       if (myGen != _scanGen) return;
+      _scanGen++;
+      _clearAll();
       state = state.copyWith(
         isLoading: false,
         error: 'Failed to scan library: $e. Check server connection.',

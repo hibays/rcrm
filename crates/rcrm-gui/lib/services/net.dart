@@ -96,10 +96,15 @@ bool _certCallback(X509Certificate cert, String host, int port) {
 HttpClient createTrustAwareHttpClient() =>
     HttpClient()..badCertificateCallback = _certCallback;
 
-final HttpClient sharedHttpClient = createTrustAwareHttpClient()
+/// A trust-aware client with the shared connection/timeout policy. Used by
+/// both the general fetcher and the WebDAV scanner so neither silently loses
+/// the timeouts when its own client is created.
+HttpClient createScanHttpClient() => createTrustAwareHttpClient()
   ..maxConnectionsPerHost = _isMobile ? 13 : 31
   ..connectionTimeout = const Duration(seconds: 20)
   ..idleTimeout = const Duration(seconds: 10);
+
+final HttpClient sharedHttpClient = createScanHttpClient();
 
 /// Shared Basic Auth header set once on server start.
 Map<String, String>? sharedAuthHeader;

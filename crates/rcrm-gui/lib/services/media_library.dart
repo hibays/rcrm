@@ -4,6 +4,11 @@
 // Scans the WebDAV server for media files, organizes them into videos
 // and albums. Image grouping strategy is configurable: by folder or by format.
 
+import 'dart:async';
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 import '../models/album.dart';
 import '../models/media_item.dart';
 import '../utils/natural_sort.dart';
@@ -25,8 +30,63 @@ enum MediaClassification { folder, format, none }
 /// alike.
 const String kUngroupedAlbumName = 'Ungrouped';
 
+/// Mobile storage is UFS/eMMC (no seek cost), so sibling PROPFINDs may overlap.
+/// A desktop may still be spinning, where concurrent directory reads make the
+/// head thrash — that path stays strictly serial.
+final bool _parallelDirs = Platform.isAndroid || Platform.isIOS;
+
+/// Hard ceiling on in-flight PROPFINDs per library. The scan client allows 13
+/// sockets on mobile; staying below that (and far below the server's 50
+/// connections) means a deep tree can never have a request rejected — a
+/// rejected request used to be parsed as an empty directory, silently losing
+/// a whole subtree.
+int _maxParallelListsFor(bool parallelDirs) => parallelDirs ? 8 : 1;
+
 class MediaLibrary {
   final WebDavClient _client;
+
+  /// Injected by tests so the parallel path can run on the desktop VM, where
+  /// `_parallelDirs` is false. Production uses the platform-derived defaults.
+  @visibleForTesting
+  final bool parallelDirs;
+  @visibleForTesting
+  final int maxParallelLists;
+
+  int _activeLists = 0;
+  final List<Completer<void>> _listWaiters = [];
+
+  /// PROPFINDs that failed during the current scan. A partial library is
+  /// better than an empty one: individual folders are skipped, but the rest
+  /// of the library still renders. Exposed after [scanAll] so the provider
+  /// can surface a "some folders unavailable" notice without wiping state.
+  int failedLists = 0;
+
+  /// A global (per-library) gate, not a per-recursion-level fan-out: N nested
+  /// waves of 16 used to multiply into 256 concurrent requests.
+  Future<ListAllResult> _limitedListAll(String path) async {
+    if (_activeLists >= maxParallelLists) {
+      // Slot hand-off: the completing holder transfers its slot directly to
+      // the first waiter instead of releasing it. No fresh caller can slip in
+      // between the wake-up and this continuation, so the cap cannot be
+      // exceeded by a TOCTOU race.
+      final waiter = Completer<void>();
+      _listWaiters.add(waiter);
+      await waiter.future;
+    } else {
+      _activeLists++;
+    }
+    try {
+      final result = await _client.listAll(path);
+      if (result.error != null) throw StateError(result.error!);
+      return result;
+    } finally {
+      if (_listWaiters.isNotEmpty) {
+        _listWaiters.removeAt(0).complete();
+      } else {
+        _activeLists--;
+      }
+    }
+  }
 
   /// How IMAGES are grouped for the photo tab. The video side keeps its own
   /// setting and passes it to [buildAlbums], so one tab's choice can never
@@ -36,7 +96,13 @@ class MediaLibrary {
   MediaLibrary(
     this._client, {
     this.imageClassification = MediaClassification.folder,
-  });
+    @visibleForTesting bool? debugParallelDirs,
+    @visibleForTesting int? debugMaxParallelLists,
+  })  : parallelDirs = debugParallelDirs ?? _parallelDirs,
+        // Derive the gate from the *effective* mode: injecting only
+        // `debugParallelDirs` must actually turn on parallel scanning.
+        maxParallelLists = debugMaxParallelLists ??
+            _maxParallelListsFor(debugParallelDirs ?? _parallelDirs);
 
   /// Scan the entire media library starting from root (/).
   ///
@@ -51,6 +117,7 @@ class MediaLibrary {
   }) async {
     final allVideos = <MediaItem>[];
     final allImages = <MediaItem>[];
+    failedLists = 0;
     await _scanRecursive('/', allVideos, allImages, onBatch: onBatch);
     final albumList = _group(allImages, imageClassification);
     return (videos: allVideos, albums: albumList);
@@ -185,7 +252,7 @@ class MediaLibrary {
     void Function(List<MediaItem> videos, List<MediaItem> images)? onBatch,
   }) async {
     if (depth >= _maxRecurseDepth) return;
-    final result = await _client.listAll(path);
+    final result = await _limitedListAll(path);
     final batchVideos = <MediaItem>[];
     final batchImages = <MediaItem>[];
     for (final item in result.files) {
@@ -200,14 +267,48 @@ class MediaLibrary {
     onBatch?.call(batchVideos, batchImages);
     // Yield to event loop so XML parsing doesn't freeze the UI
     await Future.delayed(Duration.zero);
-    for (final subdir in result.subdirs) {
-      await _scanRecursive(
-        subdir,
-        allVideos,
-        allImages,
-        depth: depth + 1,
-        onBatch: onBatch,
+    if (parallelDirs) {
+      // Flash: launch every sibling, but `_limitedListAll` caps the actual
+      // number of in-flight PROPFINDs globally (per library), so a deep tree
+      // cannot multiply into hundreds of requests.
+      // One failed PROPFIND must not abort the whole tree. A mobile network
+      // hiccup on a single folder used to bubble out of Future.wait, make the
+      // provider clear the ENTIRE library and leave the user staring at an
+      // empty screen. Isolate the failure per subtree; the rest still loads.
+      await Future.wait(
+        result.subdirs.map(
+          (subdir) => _scanRecursive(
+            subdir,
+            allVideos,
+            allImages,
+            depth: depth + 1,
+            onBatch: onBatch,
+          ).catchError((Object _) {
+            failedLists++;
+            return null;
+          }),
+        ),
       );
+    } else {
+      // Spinning disk: strictly serial, so the server reads one directory at
+      // a time. `WebDavClient.listAll` parses small replies inline and only
+      // sends large ones to an isolate; serialising the requests themselves
+      // costs no extra latency on flash either.
+      for (final subdir in result.subdirs) {
+        try {
+          await _scanRecursive(
+            subdir,
+            allVideos,
+            allImages,
+            depth: depth + 1,
+            onBatch: onBatch,
+          );
+        } catch (_) {
+          // Same policy as the parallel branch: skip this subtree, keep the
+          // rest of the library. One bad folder must never empty the UI.
+          failedLists++;
+        }
+      }
     }
   }
 

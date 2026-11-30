@@ -468,6 +468,15 @@ class _State extends ConsumerState<CastRemoteScreen>
         if (gen != _dirLoadGen) return;
         if (!mounted) return;
         setState(() {
+          // `_currentDir` already names the requested folder. Clear the grids
+          // and mark them loaded for THAT folder too — otherwise the toolbar
+          // shows the new path while the old folder's videos stay on screen,
+          // and the error banner (shown only when content is empty) never
+          // appears. An honest empty-with-error beats stale content.
+          _subdirs = const [];
+          _videos = const [];
+          _images = const [];
+          _loadedDir = path;
           _loadingDir = false;
           _dirError = true;
         });
@@ -1436,8 +1445,9 @@ class _FolderPreviewState extends ConsumerState<_FolderPreview> {
   /// First media child per folder. A real hit is cached for the session; a
   /// resolved-empty result is cached briefly ([_emptyTtl]) so returning to a
   /// directory reuses folder thumbnails instead of re-probing every visible
-  /// row. The TTL is short so a folder that was probed during a connectivity
-  /// hiccup (listAll returns [] for failures too) recovers automatically.
+  /// row. `listAll` reports failures via `error`; `_probe` maps those to null,
+  /// and the short TTL lets a folder probed during a connectivity hiccup
+  /// recover automatically.
   static final Map<String, ({MediaItem? item, DateTime? emptyUntil})> _cache =
       {};
   static const Duration _emptyTtl = Duration(seconds: 20);
