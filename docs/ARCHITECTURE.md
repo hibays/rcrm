@@ -88,8 +88,9 @@ the perf probe) all use the single `rcrm_core::verify_files` pass. It opens
 each encrypted file and checks its header against the keyring, classifying
 each result as `verified`, `locked` (wrong key — retry with another password)
 or `io_failed` (real I/O error — **never** an excuse to ask for another
-password). The CLI drops `io_failed` after a warning; the bridge likewise
-excludes them from the locked set and only warns.
+password). The CLI warns and drops them; the bridge keeps them in a separate
+set, excludes them from the locked count, and re-verifies them on the next
+attempt so a transient error can recover.
 
 Before verification, `ScanStrategy::detect_for_paths(paths)` picks one I/O
 shape for the whole library: **Sequential** on a spinning disk (single reader,
