@@ -68,6 +68,14 @@ struct Session {
 	scanned: Vec<(usize, PathBuf)>,
 	/// Files that are still locked (no key in the keyring can open them).
 	locked: Vec<PathBuf>,
+	/// Files whose verification hit a real I/O error. Kept apart from `locked`
+	/// so a wrong password never counts them, and re-checked on the next
+	/// attempt in case the I/O condition has cleared.
+	io_failed: Vec<PathBuf>,
+	/// Whether `locked`/`io_failed` have been put in physical order. Sorting
+	/// once per session (not per password attempt) keeps `stop()` responsive
+	/// on an HDD even when a permanently broken file keeps `io_failed` alive.
+	sorted: bool,
 	/// The one keyring that owns every derived key. Lives across the
 	/// start → locked → start attempts so an added password costs exactly one
 	/// Argon2id derivation, and is moved into the server once it starts.
@@ -87,6 +95,8 @@ impl Session {
 			cancel: Arc::new(AtomicBool::new(false)),
 			scanned: Vec::new(),
 			locked: Vec::new(),
+			io_failed: Vec::new(),
+			sorted: false,
 			keyring: None,
 			cached_dirs: Vec::new(),
 			unlocked: 0,
@@ -99,6 +109,8 @@ impl Session {
 	fn reset_caches(&mut self) {
 		self.scanned.clear();
 		self.locked.clear();
+		self.io_failed.clear();
+		self.sorted = false;
 		self.keyring = None;
 		self.cached_dirs.clear();
 		self.unlocked = 0;
@@ -521,11 +533,17 @@ fn run_start(
 ) {
 	emit_event(event::PROGRESS, 0, 0, 0);
 
+	// Decide the I/O shape before Step 1 moves `dirs` into the session cache.
+	// One strategy covers the whole library, so probe every root: a single
+	// spinning volume must not be forced into the parallel shape.
+	let strategy =
+		rcrm_core::ScanStrategy::detect_for_paths(dirs.iter().map(std::path::PathBuf::as_path));
+
 	// --- Step 1: scan directories (once) ---
 	// `dirs` was parsed and canonicalized in `start()`. The cache lives in
 	// `SESSION`; we don't hold the lock across the (possibly long) walk, which
 	// is what lets `stop()` cancel and return immediately.
-	let all_paths = {
+	{
 		let g = SESSION.lock();
 		if g.scanned.is_empty() {
 			drop(g);
@@ -539,11 +557,8 @@ fn run_start(
 			let mut g = SESSION.lock();
 			g.scanned = all;
 			g.cached_dirs = dirs;
-			g.scanned.clone()
-		} else {
-			g.scanned.clone()
 		}
-	};
+	}
 
 	// A stop() may have arrived while we scanned. Bail before doing any
 	// irreversible work — no server has been created, so there is nothing to
@@ -571,62 +586,58 @@ fn run_start(
 	// scan + verification phase. Dropping it zeroes the bytes in place.
 	drop(password);
 
-	// On first call, the locked set starts empty — move all files there.
-	{
+	// First attempt starts from the full scan; later attempts retry the wrong-
+	// key files *and* the I/O failures, so a transient error can recover. The
+	// physical-order sort happens outside the lock — an HDD can spend seconds
+	// there and `stop()` must not block on SESSION.
+	let (mut pending, need_sort) = {
 		let mut g = SESSION.lock();
-		if g.locked.is_empty() {
-			for (_, fp) in &all_paths {
-				g.locked.push(fp.clone());
-			}
-		}
-	}
-
-	// Verify remaining locked files, reporting progress to Dart as we go.
-	let locked_snapshot = SESSION.lock().locked.clone();
-	let total = locked_snapshot.len();
-	emit_event(event::PROGRESS, 1, 0, total as i32);
-	let step = (total / 50).max(1);
-	let mut still_locked: Vec<PathBuf> = Vec::new();
-	let mut newly_unlocked = 0u64;
-
-	for (i, fp) in locked_snapshot.iter().enumerate() {
-		let ok = std::fs::File::open(fp)
-			.ok()
-			.and_then(|mut f| {
-				keyring
-					.manager
-					.as_ref()
-					.expect("keyring initialized above")
-					.read_file_header_any_key(&mut f)
-					.ok()
-			})
-			.is_some();
-		if ok {
-			newly_unlocked += 1;
+		let first = g.locked.is_empty() && g.io_failed.is_empty();
+		let mut base = if first {
+			g.scanned
+				.iter()
+				.map(|(_, fp)| fp.clone())
+				.collect::<Vec<_>>()
 		} else {
-			still_locked.push(fp.clone());
-		}
-		let done = i + 1;
-		if done % step == 0 || done == total {
-			emit_event(event::PROGRESS, 1, done as i32, total as i32);
-		}
+			std::mem::take(&mut g.locked)
+		};
+		base.append(&mut g.io_failed);
+		let need_sort = !g.sorted && strategy == rcrm_core::ScanStrategy::Sequential;
+		g.sorted = true;
+		(base, need_sort)
+	};
+	if need_sort {
+		rcrm_core::sort_by_physical_order(&mut pending);
 	}
+
+	// Only a wrong key (`outcome.locked`) needs another password. I/O errors
+	// are kept separately and re-checked on the next attempt — they never
+	// block the server. No serve-time hiding exists: the files stay in the
+	// mount set and are attempted again when a client actually requests them.
+	let manager = keyring.manager.as_ref().expect("keyring initialized above");
+	let outcome = rcrm_core::verify_files(manager, pending, strategy, |done, total| {
+		emit_event(event::PROGRESS, 1, done as i32, total as i32);
+	});
+	let newly_unlocked = outcome.verified;
 
 	{
 		let mut g = SESSION.lock();
 		g.unlocked += newly_unlocked;
-		g.locked = still_locked;
+		g.locked = outcome.locked;
+		if !outcome.io_failed.is_empty() {
+			rcrm_core::log_error!(
+				"[bridge] {} file(s) had I/O errors during verification; excluded from password retry, still attempted on demand",
+				outcome.io_failed.len()
+			);
+		}
+		g.io_failed = outcome.io_failed;
 	}
 
 	let remaining_locked = SESSION.lock().locked.len() as u64;
-	// On first attempt: if no files opened, password is wrong.
-	if newly_unlocked == 0 && SESSION.lock().unlocked == 0 {
-		keyring.verdict_locked();
-		return;
-	}
-
-	// Still locked? Need more passwords. The event carries the counts, so Dart
-	// needs no extra FFI round-trip.
+	// Only wrong-key files mean "need another password". When every file hit a
+	// real I/O error, `locked` is empty and the server can start: those files
+	// stay mounted and are retried on demand, never mistaken for a bad password.
+	// The event carries the counts, so Dart needs no extra FFI round-trip.
 	if remaining_locked > 0 {
 		keyring.verdict_locked();
 		return;
