@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rcrm::serve::{AuthConfig, FileCache, Protocol, Server, ServerContext, generate_mount_names};
-use rcrm::{Manager, SessionKey, is_supported_file};
+use rcrm::{Manager, ScanStrategy, SessionKey, is_supported_file, verify_files};
 
 // =======================
 // Helpers
@@ -101,18 +101,18 @@ fn measure_verify_pass(file_count: usize) {
 		.map(|e| e.path())
 		.collect();
 
-	let t0 = Instant::now();
-	let mut ok = 0usize;
-	for fp in &paths {
-		let hit = std::fs::File::open(fp)
-			.ok()
-			.and_then(|mut f| manager.read_file_header_any_key(&mut f).ok())
-			.is_some();
-		if hit {
-			ok += 1;
-		}
+	// Clone, detect and (for spinning disks) sort before the clock starts:
+	// those are setup, not verification. RCRM_SEQUENTIAL_SCAN=0|1 pins the
+	// shape so numbers stay comparable across hosts.
+	let mut verify_paths = paths.clone();
+	let strategy = ScanStrategy::detect_for_paths(paths.iter().map(|p| p.as_path()));
+	if strategy == ScanStrategy::Sequential {
+		rcrm::sort_by_physical_order(&mut verify_paths);
 	}
+	let t0 = Instant::now();
+	let outcome = verify_files(&manager, verify_paths, strategy, |_, _| {});
 	let dt = t0.elapsed();
+	let ok = outcome.verified as usize;
 	println!(
 		"PROBE verify_headers: {} files in {:.1}ms ({:.2}ms/file, ok={})",
 		paths.len(),

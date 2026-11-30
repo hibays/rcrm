@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use rcrm::{Manager, is_supported_file};
+use rcrm::{Manager, ScanStrategy, is_supported_file, verify_files};
 
 fn main() {
 	let dir = std::env::temp_dir().join("rcrm_verify_flow");
@@ -85,17 +85,13 @@ fn main() {
 /// Core of `verify_encryption_passwords` — returns the list of files that
 /// could NOT be opened with any registered key.
 fn verify_all(enc_files: &[PathBuf], manager: &mut Manager) -> Vec<PathBuf> {
-	let mut failed = Vec::new();
-	for p in enc_files {
-		if let Ok(mut f) = std::fs::File::open(p) {
-			match manager.read_file_header_any_key(&mut f) {
-				Ok(_) => {}
-				Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-					failed.push(p.clone());
-				}
-				Err(_) => {}
-			}
-		}
+	// Same as the CLI: path-aware detection and a physical order before the
+	// sequential pass, otherwise HDDs thrash and the example lies about I/O.
+	let mut paths = enc_files.to_vec();
+	let strategy = ScanStrategy::detect_for_paths(paths.iter().map(|p| p.as_path()));
+	if strategy == ScanStrategy::Sequential {
+		rcrm::sort_by_physical_order(&mut paths);
 	}
-	failed
+	let outcome = verify_files(manager, paths, strategy, |_, _| {});
+	outcome.locked
 }

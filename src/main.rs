@@ -16,7 +16,10 @@ use zeroize::Zeroizing;
 
 use rcrm::serve::tls as tls_config;
 use rcrm::serve::{AuthConfig, Server, ServerContext, generate_mount_names};
-use rcrm::{Manager, SessionKey, is_supported_file, resolve_ne_path_from_dir_with_progress};
+use rcrm::{
+	Manager, ScanStrategy, SessionKey, is_supported_file, resolve_ne_path_from_dir_with_progress,
+	sort_by_physical_order, verify_files,
+};
 
 // =======================
 // CLI Args
@@ -631,7 +634,7 @@ fn run_serve(
 			Some(first_pwd.as_bytes()),
 		);
 		drop(first_pwd);
-		verify_encryption_passwords(&enc_paths, &mut mgr)?;
+		verify_encryption_passwords(enc_paths, &mut mgr)?;
 		mgr
 	};
 
@@ -758,70 +761,69 @@ fn run_serve(
 /// Returns `Ok(())` only when every encrypted file verifies. Returns `Err`
 /// (with a descriptive message) if the user cancels by submitting an empty
 /// password, in which case the server must NOT start.
-fn verify_encryption_passwords(enc_files: &[PathBuf], manager: &mut Manager) -> io::Result<()> {
-	// `pending` holds the files still needing verification. On each pass we
-	// try all pending files; those that succeed are dropped, those that fail
-	// with InvalidData stay in `pending` for the next round. Adding a new
-	// key can only make more files pass, never fewer.
-	let mut pending: Vec<&PathBuf> = enc_files.iter().collect();
+fn verify_encryption_passwords(enc_files: Vec<PathBuf>, manager: &mut Manager) -> io::Result<()> {
+	// One pass per typed password. `verify_files` owns the pending paths and
+	// moves the still-locked ones back, so no PathBuf is cloned per round and
+	// the CLI gets the same storage-aware I/O shape as the GUI bridge.
+	let total = enc_files.len();
+	// One strategy covers every file, so probe each distinct parent directory:
+	// a library can span an SSD and a spinning disk.
+	let dirs: std::collections::HashSet<&Path> =
+		enc_files.iter().filter_map(|p| p.parent()).collect();
+	let strategy = ScanStrategy::detect_for_paths(dirs);
+	let mut pending = enc_files;
+	if strategy == ScanStrategy::Sequential {
+		sort_by_physical_order(&mut pending);
+	}
+	// Cumulative across password rounds: a file that hit an I/O error in an
+	// earlier round is not retried, so per-round counts would overstate success.
+	let mut verified_total = 0u64;
+	let mut io_errors_total = 0usize;
 
 	loop {
-		let mut failed: Vec<&PathBuf> = Vec::new();
-		let mut io_errors = 0usize;
-
 		let pb = ProgressBar::new(pending.len() as u64);
 		pb.set_style(
 			ProgressStyle::default_bar()
-				.template("[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} verifying ({msg})")
+				.template("[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} verifying")
 				.unwrap(),
 		);
-
-		for p in &pending {
-			pb.set_message(
-				p.file_name()
-					.unwrap_or_default()
-					.to_string_lossy()
-					.into_owned(),
-			);
-			match std::fs::File::open(p) {
-				Ok(mut f) => match manager.read_file_header_any_key(&mut f) {
-					Ok(_) => {}
-					Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-						failed.push(*p);
-					}
-					Err(_) => {
-						io_errors += 1;
-					}
-				},
-				Err(_) => {
-					io_errors += 1;
-				}
-			}
-			pb.inc(1);
-		}
+		let outcome = verify_files(
+			manager,
+			std::mem::take(&mut pending),
+			strategy,
+			|done, _| {
+				pb.set_position(done as u64);
+			},
+		);
 		pb.finish_and_clear();
+		verified_total += outcome.verified;
+		io_errors_total += outcome.io_error_count();
 
-		if io_errors > 0 {
+		if outcome.io_error_count() > 0 {
 			eprintln!(
-				"[serve] warning: {} file(s) had I/O errors during verification (will be hidden at serve time)",
-				io_errors
+				"[serve] warning: {} file(s) had I/O errors during verification (excluded from password retry; still attempted on demand at serve time)",
+				outcome.io_error_count()
 			);
 		}
 
-		if failed.is_empty() {
-			eprintln!(
-				"[serve] all {} encrypted file(s) verified successfully",
-				enc_files.len()
-			);
+		if outcome.locked.is_empty() {
+			if io_errors_total == 0 {
+				eprintln!("[serve] all {total} encrypted file(s) verified successfully");
+			} else {
+				eprintln!(
+					"[serve] {}/{} encrypted file(s) verified; {} had I/O errors",
+					verified_total, total, io_errors_total
+				);
+			}
 			return Ok(());
 		}
 
 		eprintln!(
 			"[serve] {} of {} encrypted file(s) could not be decrypted with current password(s)",
-			failed.len(),
-			enc_files.len()
+			outcome.locked.len(),
+			total
 		);
-		if let Some(example) = failed.first() {
+		if let Some(example) = outcome.locked.first() {
 			eprintln!("[serve] example: {}", example.display());
 		}
 
@@ -837,13 +839,13 @@ fn verify_encryption_passwords(enc_files: &[PathBuf], manager: &mut Manager) -> 
 				format!(
 					"Password verification failed: {} of {} encrypted file(s) could not be decrypted. \
 					 Server not started.",
-					failed.len(),
-					enc_files.len()
+					outcome.locked.len(),
+					total
 				),
 			));
 		}
 
 		manager.use_added_key(pwd.as_bytes());
-		pending = failed;
+		pending = outcome.locked;
 	}
 }
