@@ -147,6 +147,21 @@ and the verdict are pushed through the event callback: `code=1` progress (`a`=0 
 1 verify, `b`/`c`=done/total), `code=-2` locked (`a`/`b`/`c` =
 encrypted/locked/unlocked), `code=2` running, `-1` error, `0` stopped.
 
+File-header verification is shared with the CLI via `rcrm_core::verify_files`.
+A real I/O error on an encrypted file is **not** treated as a wrong password:
+it is excluded from the `locked` count (only counted in a warning), so a
+single unreadable file can no longer cause an endless "try another password"
+loop. The `locked` event therefore means "wrong key", not "any file that did
+not open".
+
+On Linux, a locked secret page is protected from core dumps with
+`MADV_DONTDUMP` and `MADV_WIPEONFORK`. If the kernel refuses `DONTDUMP`, core
+dumps are disabled process-wide via `rcrm_core::disable_core_dumps()`
+(`setrlimit(RLIMIT_CORE, 0)`); a further failure is best-effort and does not
+make password storage unavailable. Argon2id's 32 MiB working set is owned by
+`Argon2Blocks`, which wipes every block on drop — argon2's own allocator only
+deallocates it.
+
 ## Crypt
 
 | Function | Signature | Returns |

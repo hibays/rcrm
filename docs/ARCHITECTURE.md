@@ -81,6 +81,30 @@ Flutter startup → ServerNotifier.start()
   → Riverpod state → Screen rebuilds
 ```
 
+#### Password verification & I/O strategy
+
+The four callers (CLI `serve`, the Flutter bridge `start()`, the example and
+the perf probe) all use the single `rcrm_core::verify_files` pass. It opens
+each encrypted file and checks its header against the keyring, classifying
+each result as `verified`, `locked` (wrong key — retry with another password)
+or `io_failed` (real I/O error — **never** an excuse to ask for another
+password). The CLI drops `io_failed` after a warning; the bridge likewise
+excludes them from the locked set and only warns.
+
+Before verification, `ScanStrategy::detect_for_paths(paths)` picks one I/O
+shape for the whole library: **Sequential** on a spinning disk (single reader,
+files sorted by inode on Unix / NTFS MFT record on Windows so the head moves
+forward), **Parallel** on flash (bounded worker pool). Detection is
+path-aware (a Windows library on a spinning `D:` is not judged by the SSD
+`C:`), conservative on unknown volumes, and can be overridden with
+`RCRM_SEQUENTIAL_SCAN=1|0` for containers/virtual disks that misreport.
+`sort_by_physical_order` runs **once**, when the locked set is first built —
+not once per password attempt.
+
+A single failed PROPFIND during a library scan skips only that subtree; the
+rest of the library still renders and `MediaLibrary.failedLists` records how
+many folders were unavailable.
+
 ### Auth Flow
 
 ```
