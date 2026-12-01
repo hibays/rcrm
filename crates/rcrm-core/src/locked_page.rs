@@ -1,152 +1,21 @@
 // locked_page.rs
-// Page-aligned, mlock'd memory for sensitive keys.
-// On drop: zeroized, unlocked, freed.
-//
-// Linux/macOS: mmap(ANON|PRIVATE) + mlock (+ MADV_DONTDUMP on Linux)
-// Windows:     VirtualAlloc(MEM_COMMIT|RESERVE) + VirtualLock
+// A fixed-size secret key in page-locked memory. The allocation primitive
+// lives in mem.rs; this file only provides the `LockedKey<N>` shape used by
+// crypt.rs and project.rs. Its public API (new / zeroed / as_bytes /
+// as_mut_bytes / Clone / PartialEq / Eq / AsRef / Drop) is unchanged.
 
 use std::io;
-use zeroize::Zeroize;
 
-// ── Platform-specific allocation ────────────────────────
-
-/// Process-wide best-effort core-dump policy. `alloc_locked` tries it lazily
-/// when `MADV_DONTDUMP` is unavailable; startup code may call it explicitly.
-/// Failure is non-fatal — locked pages are still zeroized on drop.
-#[cfg(target_os = "linux")]
-pub use imp::disable_core_dumps;
-
-#[cfg(unix)]
-mod imp {
-	use std::io;
-	use std::ptr;
-
-	/// Fallback for hosts where `MADV_DONTDUMP` is unavailable: disable core
-	/// dumps process-wide. Idempotent; failure is best-effort and never aborts
-	/// key derivation.
-	#[cfg(target_os = "linux")]
-	pub fn disable_core_dumps() -> io::Result<()> {
-		let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
-		if unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) } != 0 {
-			return Err(io::Error::last_os_error());
-		}
-		limit.rlim_cur = 0;
-		if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
-			return Err(io::Error::last_os_error());
-		}
-		Ok(())
-	}
-
-	pub fn alloc_locked(size: usize) -> io::Result<(*mut u8, usize)> {
-		let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
-		let len = size.max(1).next_multiple_of(page_size);
-		let ptr = unsafe {
-			libc::mmap(
-				ptr::null_mut(),
-				len,
-				libc::PROT_READ | libc::PROT_WRITE,
-				libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-				-1,
-				0,
-			)
-		};
-		if ptr == libc::MAP_FAILED {
-			return Err(io::Error::last_os_error());
-		}
-		if unsafe { libc::mlock(ptr, len) } != 0 {
-			let e = io::Error::last_os_error();
-			unsafe { libc::munmap(ptr, len) };
-			return Err(e);
-		}
-		// Keep the key out of core dumps, like OpenSSL's secure heap.
-		#[cfg(target_os = "linux")]
-		{
-			// SAFETY: ptr is page-aligned, non-null, and `len` bytes are a
-			// live private anonymous mapping owned by this call; the advice
-			// values are constants. No other reference to the page exists.
-			unsafe {
-				// DONTDUMP takes precedence over /proc/pid/coredump_filter
-				// (man madvise(2)); the global fallback is best-effort. A
-				// hardened host may refuse both — that must not turn into a
-				// key-derivation failure.
-				if libc::madvise(ptr, len, libc::MADV_DONTDUMP) != 0 {
-					let _ = disable_core_dumps();
-				}
-				// man madvise(2) recommends WIPEONFORK for "cryptographic
-				// secrets": a forked child gets zeros, not a CoW alias.
-				// Best-effort (Linux >= 4.14).
-				let _ = libc::madvise(ptr, len, libc::MADV_WIPEONFORK);
-			}
-		}
-		Ok((ptr as *mut u8, len))
-	}
-
-	pub unsafe fn free_locked(ptr: *mut u8, len: usize) {
-		unsafe {
-			libc::munlock(ptr as *const _, len);
-			libc::munmap(ptr as *mut _, len);
-		}
-	}
-}
-
-#[cfg(windows)]
-mod imp {
-	use std::io;
-	use std::ptr;
-
-	const MEM_COMMIT: u32 = 0x1000;
-	const MEM_RESERVE: u32 = 0x2000;
-	const MEM_RELEASE: u32 = 0x8000;
-	const PAGE_READWRITE: u32 = 0x04;
-	unsafe extern "system" {
-		fn VirtualAlloc(
-			lpAddress: *const core::ffi::c_void,
-			dwSize: usize,
-			flAllocationType: u32,
-			flProtect: u32,
-		) -> *mut core::ffi::c_void;
-		fn VirtualFree(lpAddress: *mut core::ffi::c_void, dwSize: usize, dwFreeType: u32) -> i32;
-		fn VirtualLock(lpAddress: *const core::ffi::c_void, dwSize: usize) -> i32;
-		fn VirtualUnlock(lpAddress: *const core::ffi::c_void, dwSize: usize) -> i32;
-	}
-
-	pub fn alloc_locked(size: usize) -> io::Result<(*mut u8, usize)> {
-		// 4096 is universal on modern Windows (x86/x64/ARM64).
-		// GetSystemInfo would be more correct but adds complexity.
-		const PAGE_SIZE: usize = 4096;
-		let len = size.max(1).next_multiple_of(PAGE_SIZE);
-		let ptr =
-			unsafe { VirtualAlloc(ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
-		if ptr.is_null() {
-			return Err(io::Error::last_os_error());
-		}
-		if unsafe { VirtualLock(ptr, len) } == 0 {
-			let e = io::Error::last_os_error();
-			unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
-			return Err(e);
-		}
-		Ok((ptr as *mut u8, len))
-	}
-
-	pub unsafe fn free_locked(ptr: *mut u8, len: usize) {
-		unsafe {
-			VirtualUnlock(ptr as *const _, len);
-			VirtualFree(ptr as *mut _, 0, MEM_RELEASE);
-		}
-	}
-}
-
-// ── LockedKey ───────────────────────────────────────────
+use crate::mem::LockedBuffer;
 
 /// A page-locked buffer holding a fixed-size secret.
 ///
 /// The memory is allocated on a private, anonymous page, locked with
 /// `mlock` (Unix) or `VirtualLock` (Windows) so it cannot be paged to
-/// swap (and `MADV_DONTDUMP` on Linux keeps it out of core dumps). On drop
-/// the contents are zeroized and the page released.
+/// swap, and is kept out of core dumps on Linux. On drop the contents are
+/// zeroized and the page released.
 pub struct LockedKey<const N: usize> {
-	ptr: *mut u8,
-	page_len: usize,
+	buf: LockedBuffer,
 }
 
 // LockedKey wraps raw memory but the page is private and never aliased.
@@ -159,11 +28,9 @@ impl<const N: usize> LockedKey<N> {
 	/// # Errors
 	/// Returns `io::Error` if allocation or locking fails.
 	pub fn new(data: &[u8; N]) -> io::Result<Self> {
-		let (ptr, page_len) = imp::alloc_locked(N)?;
-		unsafe {
-			ptr.copy_from_nonoverlapping(data.as_ptr(), N);
-		}
-		Ok(Self { ptr, page_len })
+		let mut buf = LockedBuffer::zeroed(N)?;
+		buf.as_mut_bytes().copy_from_slice(data);
+		Ok(Self { buf })
 	}
 
 	/// Allocate a locked page with zeroed memory. Caller writes key material
@@ -176,17 +43,17 @@ impl<const N: usize> LockedKey<N> {
 	/// # Errors
 	/// Returns `io::Error` if allocation or locking fails.
 	pub fn zeroed() -> io::Result<Self> {
-		let (ptr, page_len) = imp::alloc_locked(N)?;
-		// Memory from mmap(MAP_ANON) / VirtualAlloc is already zeroed.
-		Ok(Self { ptr, page_len })
+		Ok(Self {
+			buf: LockedBuffer::zeroed(N)?,
+		})
 	}
 
 	/// Borrow the key as `&[u8; N]`.
 	#[inline]
 	pub fn as_bytes(&self) -> &[u8; N] {
-		// SAFETY: ptr was written with N bytes and never modified
-		// (except zeroed on drop, at which point the reference is gone).
-		unsafe { &*(self.ptr as *const [u8; N]) }
+		// SAFETY: `buf` owns at least N bytes, was allocated locked and zeroed,
+		// and only this `&self` can read it. Its length is exactly N.
+		unsafe { &*(self.buf.as_bytes().as_ptr().cast::<[u8; N]>()) }
 	}
 
 	/// Mutably borrow the key as `&mut [u8; N]` for direct writes into
@@ -194,10 +61,9 @@ impl<const N: usize> LockedKey<N> {
 	/// exposure.
 	#[inline]
 	pub fn as_mut_bytes(&mut self) -> &mut [u8; N] {
-		// SAFETY: ptr points to a uniquely-owned locked page of page_len
-		// bytes, with N ≤ page_len. The returned reference is valid for the
-		// lifetime of &mut self.
-		unsafe { &mut *(self.ptr as *mut [u8; N]) }
+		// SAFETY: `buf` owns at least N bytes; `&mut self` gives exclusive
+		// access. Its length is exactly N.
+		unsafe { &mut *(self.buf.as_mut_bytes().as_mut_ptr().cast::<[u8; N]>()) }
 	}
 }
 
@@ -223,16 +89,8 @@ impl<const N: usize> AsRef<[u8; N]> for LockedKey<N> {
 	}
 }
 
-impl<const N: usize> Drop for LockedKey<N> {
-	fn drop(&mut self) {
-		// Zeroize
-		self.as_mut_bytes().zeroize();
-		// Unlock + free
-		unsafe {
-			imp::free_locked(self.ptr, self.page_len);
-		}
-	}
-}
+// No explicit Drop: `buf`'s Drop zeroizes and unlocks. Kept as a comment so
+// the contract stays visible at the type that users actually hold.
 
 #[cfg(test)]
 mod tests {
@@ -280,8 +138,8 @@ mod tests {
 		let data = [0u8; 32];
 		let key = LockedKey::new(&data).expect("alloc_locked failed");
 		drop(key);
-		// If we reach here without segfault, the OS-level
-		// munlock+munmap / VirtualUnlock+VirtualFree worked.
+		// If we reach here without segfault, the OS-level munlock+munmap /
+		// VirtualUnlock+VirtualFree worked.
 	}
 
 	#[test]
@@ -292,5 +150,13 @@ mod tests {
 		assert_eq!(b.as_bytes(), &[2u8; 32]);
 		drop(a);
 		assert_eq!(b.as_bytes(), &[2u8; 32]);
+	}
+
+	#[test]
+	fn clone_keeps_equal_value_but_distinct_page() {
+		let a = LockedKey::new(&[7u8; 32]).expect("alloc_locked failed");
+		let b = a.clone();
+		assert_eq!(a.as_bytes(), b.as_bytes());
+		assert!(!std::ptr::eq(a.as_bytes().as_ptr(), b.as_bytes().as_ptr()));
 	}
 }

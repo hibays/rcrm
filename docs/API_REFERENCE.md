@@ -154,9 +154,12 @@ single unreadable file can no longer cause an endless "try another password"
 loop. The `locked` event therefore means "wrong key", not "any file that did
 not open".
 
-On Linux, a locked secret page is protected from core dumps with
-`MADV_DONTDUMP` and `MADV_WIPEONFORK`. If the kernel refuses `DONTDUMP`, core
-dumps are disabled process-wide via `rcrm_core::disable_core_dumps()`
+All page-locked secrets — derived keys (`rcrm_core::LockedKey<N>`) and the
+pending password — are allocated by the single `rcrm_core::LockedBuffer` in
+`mem.rs`; the bridge no longer has its own copy of the mlock/core-dump code.
+On Linux that one allocator protects every page with `MADV_DONTDUMP` and
+`MADV_WIPEONFORK`. If the kernel refuses `DONTDUMP`, core dumps are disabled
+process-wide via `rcrm_core::disable_core_dumps()`
 (`setrlimit(RLIMIT_CORE, 0)`); a further failure is best-effort and does not
 make password storage unavailable. Argon2id's 32 MiB working set is owned by
 `Argon2Blocks`, which wipes every block on drop — argon2's own allocator only

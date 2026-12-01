@@ -798,7 +798,7 @@ Files smaller than `calibration_amount` (2048 bytes default) are fully encrypted
 - Certificate policy is **pinning, not trust-all**: an untrusted certificate is refused and shown to the user; only that exact SHA-1 is pinned for the session
 - Random per-session Basic Auth credentials
 - `zeroize::Zeroizing` for plaintext buffers
-- `LockedKey` page-locked OS memory (mlock/VirtualLock)
+- One page-locked memory primitive: `rcrm_core::mem::LockedBuffer` (mlock/VirtualLock, `MADV_DONTDUMP` with a process-wide fallback, `MADV_WIPEONFORK`, zeroized on drop). Both derived keys (`LockedKey<N>`, which internally holds it) and the pending password use this one allocator — the hardening cannot drift between them.
 - `SessionKey` re-encrypts cached heads in process memory
 - No plaintext on disk: thumbnails and posters live in RAM (the opt-in `ThumbCache` stores small WebP thumbnails only), and live-photo payloads are served from RAM
 - All `extern "C"` functions have `# Safety` docs; every buffer handed to Rust has one documented owner (see `docs/API_REFERENCE.md`)

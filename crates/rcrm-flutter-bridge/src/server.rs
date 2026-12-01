@@ -18,7 +18,7 @@ use std::sync::LazyLock as Lazy;
 
 use rcrm_core::Manager;
 
-use crate::locked::LockedPassword;
+use rcrm_core::LockedBuffer;
 use rcrm_server::serve::{
 	AuthConfig, FileCache, Protocol, Server, ServerContext, generate_mount_names,
 };
@@ -123,7 +123,7 @@ static LAST_ERROR: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 /// The one pending password: a page-locked allocation (never in the ordinary
 /// heap, never swapped to disk) plus the length Dart actually wrote. No address
 /// is stored — identity comes from the allocation's own pointer. Moving the
-/// struct copies no plaintext, and `LockedKey::drop` zeroizes + unlocks.
+/// struct copies no plaintext, and `LockedBuffer::drop` zeroizes + unlocks.
 ///
 /// There is deliberately NO heap fallback. The core already needs mlock for
 /// every derived key and the session key, so a host that cannot lock one page
@@ -132,7 +132,7 @@ static LAST_ERROR: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 const MAX_PASSWORD_LEN: usize = 1024;
 
 struct Password {
-	bytes: LockedPassword,
+	bytes: LockedBuffer,
 }
 
 impl Password {
@@ -243,7 +243,7 @@ pub fn password_buffer(len: usize) -> *mut u8 {
 	// Dropping the old value zeroizes/unlocks it.
 	let mut pending = PENDING_PASSWORD.lock();
 	*pending = None;
-	let bytes = match LockedPassword::zeroed(len) {
+	let bytes = match LockedBuffer::zeroed(len) {
 		Ok(bytes) => bytes,
 		Err(e) => {
 			// No heap fallback: the core needs mlock for every derived key and
